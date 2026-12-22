@@ -1,214 +1,124 @@
-const { Telegraf, Markup } = require("telegraf");
+const TelegramBot = require("node-telegram-bot-api");
 const express = require("express");
-const Database = require("better-sqlite3");
+const { Pool } = require("pg");
+const crypto = require("crypto");
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = Number(process.env.ADMIN_ID || 0);
-if (!BOT_TOKEN || !ADMIN_ID) {
-  console.error("Set BOT_TOKEN and ADMIN_ID environment variables.");
-  process.exit(1);
-}
+const required=["BOT_TOKEN","ADMIN_ID","DATABASE_URL","PUBLIC_URL"];
+for(const k of required){if(!process.env[k]) throw new Error(`Missing environment variable: ${k}`);}
+const ADMIN_ID=String(process.env.ADMIN_ID);
+const PUBLIC_URL=process.env.PUBLIC_URL.replace(/\/+$/,"");
+const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
+const bot=new TelegramBot(process.env.BOT_TOKEN,{polling:true});
+const app=express();
+app.use(express.json({limit:"2mb"}));
 
-const db = new Database(process.env.DB_PATH || "msj_bot.db");
-db.pragma("journal_mode = WAL");
-db.exec(`
-CREATE TABLE IF NOT EXISTS users (
- telegram_id INTEGER PRIMARY KEY, role TEXT NOT NULL DEFAULT 'reseller',
- balance REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
- created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS customers (
- code TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id INTEGER NOT NULL,
- plan_months INTEGER NOT NULL, price REAL NOT NULL, expires_at TEXT NOT NULL,
- active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS prices (
- months INTEGER PRIMARY KEY, price REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS transactions (
- id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL,
- kind TEXT NOT NULL, amount REAL NOT NULL, customer_code TEXT,
- note TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-`);
-for (const [m,p] of [[1,8],[3,21],[6,37],[12,59]]) {
- db.prepare("INSERT OR IGNORE INTO prices(months,price) VALUES(?,?)").run(m,p);
+async function init(){
+ await pool.query(`CREATE TABLE IF NOT EXISTS customers(
+ code VARCHAR(6) PRIMARY KEY, name TEXT NOT NULL, telegram_id TEXT,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL,
+ blocked BOOLEAN NOT NULL DEFAULT FALSE
+ )`);
+ await pool.query(`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
+ await pool.query(`CREATE TABLE IF NOT EXISTS user_state(telegram_id TEXT PRIMARY KEY,state TEXT NOT NULL,data JSONB NOT NULL DEFAULT '{}'::jsonb)`);
 }
-db.prepare("INSERT OR IGNORE INTO users(telegram_id,role,balance) VALUES(?,?,?)").run(ADMIN_ID,"admin",0);
-
-const bot = new Telegraf(BOT_TOKEN);
-const web = express();
-web.get("/", (_q,s)=>s.send("MSJ Premium Android Bot is running."));
-web.get("/health", (_q,s)=>s.json({ok:true}));
-web.listen(process.env.PORT || 3000,()=>console.log("Health server running"));
-
-const pending = new Map();
-const isAdmin = ctx => Number(ctx.from.id) === ADMIN_ID;
-function user(ctx) {
-  if (isAdmin(ctx)) return {telegram_id:ADMIN_ID,role:"admin",balance:0,active:1};
-  return db.prepare("SELECT * FROM users WHERE telegram_id=?").get(Number(ctx.from.id));
-}
-function menu(ctx) {
- const u=user(ctx);
- const rows=[
-  [Markup.button.callback("🆔 Create ID","create"),Markup.button.callback("♻️ Renew ID","renew")],
-  [Markup.button.callback("💰 Balance","balance"),Markup.button.callback("📋 My Customers","customers")],
-  [Markup.button.callback("📅 Expired IDs","expired")]
- ];
- if (u && u.role==="admin") rows.push(
-  [Markup.button.callback("👥 Reseller Management","resellers"),Markup.button.callback("➕ Add Credit","credit")],
-  [Markup.button.callback("💵 Set Prices","prices"),Markup.button.callback("🗑 Delete Customer","delete")]
- );
- return Markup.inlineKeyboard(rows);
-}
-function monthsKeyboard(action) {
- return Markup.inlineKeyboard([[1,3,6,12].map(m=>Markup.button.callback(`${m} month(s)`,`${action}_${m}`))],
- [[Markup.button.callback("⬅️ Menu","home")]]);
-}
-function addMonths(date,months) {
- const d=new Date(date); const day=d.getDate();
- d.setMonth(d.getMonth()+months);
- if(d.getDate()<day) d.setDate(0);
- return d;
-}
-function dateText(d) { return d.toISOString().slice(0,10); }
-function codeGen() {
- let code;
- do { code=Math.random().toString(36).slice(2,8).toUpperCase(); }
- while(db.prepare("SELECT code FROM customers WHERE code=?").get(code));
- return code;
-}
-function requireUser(ctx) {
- const u=user(ctx);
- if(!u || !u.active) { ctx.reply("Akses belum diaktifkan. Hubungi admin."); return null; }
- return u;
-}
-bot.start(ctx=>{
- const u=user(ctx);
- if(!u && !isAdmin(ctx)) return ctx.reply(`Selamat datang ke MSJ PREMIUM ANDROID.\\nTelegram ID anda: ${ctx.from.id}\\nMinta admin aktifkan akaun reseller anda.`);
- if(u && !u.active) return ctx.reply("Akaun reseller disekat. Hubungi admin.");
- return ctx.reply("🤖 MSJ PREMIUM ANDROID\\nPilih menu:",menu(ctx));
+const isAdmin=id=>String(id)===ADMIN_ID;
+const mainKeyboard=(admin)=>({reply_markup:{keyboard:[
+ [{text:"🆔 Create ID"},{text:"♻️ Renew ID"}],
+ [{text:"💰 Balance"},{text:"📋 My Customers"}],
+ [{text:"📅 Expired IDs"}],
+ ...(admin?[[{text:"📤 Upload Playlist (Admin)"},{text:"🛠 Admin"}]]:[])
+],resize_keyboard:true}});
+async function setState(id,state,data={}){await pool.query(`INSERT INTO user_state(telegram_id,state,data) VALUES($1,$2,$3) ON CONFLICT(telegram_id) DO UPDATE SET state=EXCLUDED.state,data=EXCLUDED.data`,[String(id),state,JSON.stringify(data)]);}
+async function getState(id){const r=await pool.query("SELECT state,data FROM user_state WHERE telegram_id=$1",[String(id)]);return r.rows[0]||null;}
+async function clearState(id){await pool.query("DELETE FROM user_state WHERE telegram_id=$1",[String(id)]);}
+function dateString(d){return new Date(d).toISOString().slice(0,10);}
+async function makeCode(){for(let i=0;i<30;i++){const c=String(crypto.randomInt(100000,1000000));const r=await pool.query("SELECT 1 FROM customers WHERE code=$1",[c]);if(!r.rowCount)return c;}throw new Error("Could not generate unique code");}
+async function playlistPresent(){const r=await pool.query("SELECT value FROM settings WHERE key='master_playlist'");return !!r.rowCount;}
+bot.onText(/\/start/,async msg=>{
+ await clearState(msg.from.id);
+ await bot.sendMessage(msg.chat.id,`Welcome ULTRA TV PROVIDER\nTelegram ID: ${msg.from.id}\nBalance: 0\n\nPilih fungsi di menu.`,mainKeyboard(isAdmin(msg.from.id)));
 });
-bot.command("menu",ctx=>ctx.reply("Menu utama:",menu(ctx)));
-bot.command("myid",ctx=>ctx.reply(`Telegram ID: ${ctx.from.id}`));
-bot.action("home",async ctx=>{await ctx.answerCbQuery(); await ctx.editMessageText("Menu utama:",menu(ctx));});
-
-bot.action("balance",async ctx=>{
- await ctx.answerCbQuery(); const u=requireUser(ctx); if(!u)return;
- const bal=isAdmin(ctx)?"Admin":`RM ${Number(u.balance).toFixed(2)}`;
- await ctx.reply(`💰 Baki: ${bal}`);
+bot.on("message",async msg=>{
+ if(!msg.text || msg.text.startsWith("/start")) return;
+ const id=msg.from.id, chat=msg.chat.id, text=msg.text.trim(), admin=isAdmin(id);
+ try{
+  const st=await getState(id);
+  if(st){
+   if(st.state==="create_name"){
+    const {months}=st.data;
+    const code=await makeCode();
+    const exp=new Date(); exp.setMonth(exp.getMonth()+Number(months));
+    await pool.query("INSERT INTO customers(code,name,telegram_id,expires_at) VALUES($1,$2,$3,$4)",[code,text,String(id),exp]);
+    await clearState(id);
+    const link=`${PUBLIC_URL}/playlist/${code}.m3u`;
+    await bot.sendMessage(chat,`🌐 ULTRA TV PROVIDER\n\nUsername : ${code}\nLink : ${link}\nExpired on : ${dateString(exp)}\n\n${GUIDE}`,mainKeyboard(admin));
+    return;
+   }
+   if(st.state==="renew_code"){
+    const code=text.replace(/\D/g,"");
+    const r=await pool.query("SELECT * FROM customers WHERE code=$1",[code]);
+    if(!r.rowCount){await bot.sendMessage(chat,"Kod tidak ditemui. Masukkan kod 6 angka yang sah.");return;}
+    const months=Number(st.data.months);
+    const old=new Date(r.rows[0].expires_at), now=new Date();
+    const from=old>now?old:now; from.setMonth(from.getMonth()+months);
+    await pool.query("UPDATE customers SET expires_at=$1,blocked=FALSE WHERE code=$2",[from,code]);
+    await clearState(id);
+    await bot.sendMessage(chat,`✅ ID diperbaharui\nUsername : ${code}\nLink : ${PUBLIC_URL}/playlist/${code}.m3u\nExpired on : ${dateString(from)}`,mainKeyboard(admin));return;
+   }
+   if(st.state==="upload_playlist" && admin){
+    if(!msg.document){await bot.sendMessage(chat,"Sila hantar fail .m3u sebagai dokumen.");return;}
+    const file=await bot.getFile(msg.document.file_id);
+    const url=`https://api.telegram.org/file/bot${process.env.BOT_TOKEN}/${file.file_path}`;
+    const response=await fetch(url);
+    if(!response.ok) throw new Error("Telegram file download failed");
+    const content=await response.text();
+    if(!content.trim().startsWith("#EXTM3U")){await bot.sendMessage(chat,"Fail ini tidak nampak seperti M3U (#EXTM3U). Cuba fail playlist yang sah.");return;}
+    await pool.query("INSERT INTO settings(key,value) VALUES('master_playlist',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",[content]);
+    await clearState(id);
+    await bot.sendMessage(chat,`✅ Playlist utama disimpan (${content.length} aksara). URL pelanggan akan menggunakan gateway bot ini.`,mainKeyboard(true));return;
+   }
+  }
+  if(text==="🆔 Create ID"){
+   if(!await playlistPresent()){await bot.sendMessage(chat,"⚠️ Admin perlu upload playlist utama dahulu.");return;}
+   await bot.sendMessage(chat,"Pilih tempoh langganan:",{reply_markup:{inline_keyboard:[[1,3,6,12].map(m=>({text:`${m} bulan`,callback_data:`create:${m}`}))]}});
+  } else if(text==="♻️ Renew ID"){
+   await bot.sendMessage(chat,"Pilih tempoh renewal:",{reply_markup:{inline_keyboard:[[1,3,6,12].map(m=>({text:`${m} bulan`,callback_data:`renew:${m}`}))]}});
+  } else if(text==="💰 Balance"){
+   await bot.sendMessage(chat,"Balance: 0\nSistem kredit reseller belum diaktifkan.",mainKeyboard(admin));
+  } else if(text==="📋 My Customers"){
+   const r=await pool.query("SELECT code,name,expires_at,blocked FROM customers WHERE telegram_id=$1 ORDER BY created_at DESC LIMIT 50",[String(id)]);
+   await bot.sendMessage(chat,r.rowCount?r.rows.map(x=>`${x.code} • ${x.name} • ${dateString(x.expires_at)} • ${x.blocked?"BLOCKED":"ACTIVE"}`).join("\n"):"Tiada pelanggan direkodkan.",mainKeyboard(admin));
+  } else if(text==="📅 Expired IDs"){
+   const r=await pool.query("SELECT code,name,expires_at FROM customers WHERE expires_at<=NOW() ORDER BY expires_at DESC LIMIT 50");
+   await bot.sendMessage(chat,r.rowCount?r.rows.map(x=>`${x.code} • ${x.name} • ${dateString(x.expires_at)}`).join("\n"):"Tiada ID luput.",mainKeyboard(admin));
+  } else if(text==="📤 Upload Playlist (Admin)" && admin){
+   await setState(id,"upload_playlist"); await bot.sendMessage(chat,"Hantar fail M3U sebagai dokumen. Ini akan menggantikan playlist utama yang tersimpan.");
+  } else if(text==="🛠 Admin" && admin){
+   const r=await pool.query("SELECT COUNT(*)::int n FROM customers");
+   await bot.sendMessage(chat,`Admin dashboard ringkas\nJumlah pelanggan: ${r.rows[0].n}\nGunakan Upload Playlist (Admin) untuk kemas kini playlist.`,mainKeyboard(true));
+  } else if(text==="🆔 Create ID" && !admin){ /* handled above */ }
+ }catch(e){console.error(e);await bot.sendMessage(chat,`Ralat: ${e.message}`);}
 });
-bot.action("create",async ctx=>{
- await ctx.answerCbQuery(); if(!requireUser(ctx))return;
- pending.set(ctx.from.id,{step:"create_month"});
- await ctx.reply("Pilih tempoh langganan:",monthsKeyboard("cm"));
+bot.on("callback_query",async q=>{
+ try{
+  const [action,months]=q.data.split(":");
+  await bot.answerCallbackQuery(q.id);
+  if(action==="create"){await setState(q.from.id,"create_name",{months});await bot.sendMessage(q.message.chat.id,"Hantar nama pelanggan untuk ID baharu.");}
+  if(action==="renew"){await setState(q.from.id,"renew_code",{months});await bot.sendMessage(q.message.chat.id,"Hantar kod pelanggan 6 angka untuk renewal.");}
+ }catch(e){console.error(e);}
 });
-bot.action(/^cm_(\d+)$/,async ctx=>{
- await ctx.answerCbQuery(); const u=requireUser(ctx); if(!u)return;
- const m=Number(ctx.match[1]); const price=db.prepare("SELECT price FROM prices WHERE months=?").get(m)?.price;
- if(price===undefined)return ctx.reply("Tempoh ini tiada harga.");
- if(!isAdmin(ctx)&&u.balance<price)return ctx.reply(`Baki tidak cukup. Harga RM ${price.toFixed(2)}; baki RM ${u.balance.toFixed(2)}.`);
- pending.set(ctx.from.id,{step:"create_name",months:m,price});
- await ctx.reply(`Harga ${m} bulan: RM ${price.toFixed(2)}\\nHantar nama pelanggan:`);
+const GUIDE=`━━━━━━━━━━━━━━━━━━\n📺 • OTT NAVIGATOR •\n\nCara Masukkan Playlist\n- Buka apps OTT\n- Setting\n- Provider\n- Add Provider\n- Playlist\n- Masukkan URL ADDRESS\n- Apply dan Activate\n\n⚠️ Cara Setting List Playlist (PENTING)\n- Setting\n- List Setting\n- Select Sort Order\n- Sort Channel By\n- Pilih Order From Provider\n\nCara Reload Media Library\n- Setting\n- Media Library\n- Reload Data\n\nCara Reload EPG\n- Setting\n- EPG Teleguide\n- Reload EPG\n\n⛔️ AMARAN\n- Jangan Share Playlist/Link Kepada Sesiapa\n- Jangan Multiple Login\n- 1 ID = 1 Device SAHAJA\n- Dilarang Uninstall App OTT Tanpa Pengetahuan Reseller\n- Pelanggaran amaran boleh menyebabkan ID disekat (tiada refund).`;
+app.get("/",(req,res)=>res.type("text").send("MSJ Premium Bot is running."));
+app.get("/health",async(req,res)=>{try{await pool.query("SELECT 1");res.json({ok:true});}catch(e){res.status(500).json({ok:false});}});
+app.get("/playlist/:code.m3u",async(req,res)=>{
+ const code=String(req.params.code);
+ const r=await pool.query("SELECT expires_at,blocked FROM customers WHERE code=$1",[code]);
+ if(!r.rowCount || r.rows[0].blocked || new Date(r.rows[0].expires_at)<=new Date())return res.status(403).type("text").send("Playlist access denied: expired or blocked.");
+ const p=await pool.query("SELECT value FROM settings WHERE key='master_playlist'");
+ if(!p.rowCount)return res.status(404).type("text").send("Master playlist not uploaded.");
+ res.set("Content-Type","application/vnd.apple.mpegurl");
+ res.set("Cache-Control","no-store");
+ res.send(p.rows[0].value);
 });
-bot.action("renew",async ctx=>{
- await ctx.answerCbQuery(); if(!requireUser(ctx))return;
- pending.set(ctx.from.id,{step:"renew_code"});
- await ctx.reply("Hantar kod ID pelanggan 6 aksara untuk renew:");
-});
-bot.action(/^rm_(\d+)$/,async ctx=>{
- await ctx.answerCbQuery(); const p=pending.get(ctx.from.id); const u=requireUser(ctx); if(!p||p.step!=="renew_month"||!u)return;
- const m=Number(ctx.match[1]); const price=db.prepare("SELECT price FROM prices WHERE months=?").get(m)?.price;
- const c=db.prepare("SELECT * FROM customers WHERE code=?").get(p.code);
- if(!c)return ctx.reply("ID pelanggan tidak ditemui.");
- if(!isAdmin(ctx)&&c.owner_id!==Number(ctx.from.id))return ctx.reply("ID ini bukan milik reseller anda.");
- if(!isAdmin(ctx)&&u.balance<price)return ctx.reply(`Baki tidak cukup. Perlu RM ${price.toFixed(2)}.`);
- const start=new Date(c.expires_at)>new Date()?new Date(c.expires_at):new Date();
- const expiry=dateText(addMonths(start,m));
- db.prepare("UPDATE customers SET plan_months=plan_months+?,price=price+?,expires_at=?,active=1 WHERE code=?").run(m,price,expiry,p.code);
- if(!isAdmin(ctx))db.prepare("UPDATE users SET balance=balance-? WHERE telegram_id=?").run(price,Number(ctx.from.id));
- db.prepare("INSERT INTO transactions(actor_id,kind,amount,customer_code,note) VALUES(?,?,?,?,?)").run(Number(ctx.from.id),"renew",-price,p.code,`${m} months`);
- pending.delete(ctx.from.id);
- ctx.reply(`✅ Renew berjaya\\nID: ${p.code}\\nTempoh tambah: ${m} bulan\\nExpired: ${expiry}\\nCaj: RM ${price.toFixed(2)}`);
-});
-bot.action("customers",async ctx=>{
- await ctx.answerCbQuery(); const u=requireUser(ctx); if(!u)return;
- const rows=isAdmin(ctx)?db.prepare("SELECT * FROM customers ORDER BY expires_at").all():db.prepare("SELECT * FROM customers WHERE owner_id=? ORDER BY expires_at").all(Number(ctx.from.id));
- if(!rows.length)return ctx.reply("Belum ada customer.");
- ctx.reply("📋 Customer list:\\n"+rows.slice(0,50).map(c=>`${c.code} | ${c.name} | ${c.expires_at} | ${c.active?"Aktif":"Blocked"}`).join("\\n"));
-});
-bot.action("expired",async ctx=>{
- await ctx.answerCbQuery(); const u=requireUser(ctx);if(!u)return;
- const rows=isAdmin(ctx)?db.prepare("SELECT * FROM customers WHERE expires_at<=date('now') ORDER BY expires_at").all():db.prepare("SELECT * FROM customers WHERE owner_id=? AND expires_at<=date('now') ORDER BY expires_at").all(Number(ctx.from.id));
- ctx.reply(rows.length? "📅 Expired IDs:\\n"+rows.map(c=>`${c.code} | ${c.name} | ${c.expires_at}`).join("\\n"):"Tiada ID expired.");
-});
-bot.action("resellers",async ctx=>{
- await ctx.answerCbQuery(); if(!isAdmin(ctx))return ctx.reply("Admin sahaja.");
- const rows=db.prepare("SELECT telegram_id,balance,active,created_at FROM users WHERE role='reseller' ORDER BY created_at DESC").all();
- ctx.reply(rows.length? "👥 Resellers:\\n"+rows.map(r=>`${r.telegram_id} | RM ${r.balance.toFixed(2)} | ${r.active?"Aktif":"Blocked"}`).join("\\n"):"Tiada reseller.");
-});
-bot.action("credit",async ctx=>{
- await ctx.answerCbQuery();if(!isAdmin(ctx))return ctx.reply("Admin sahaja.");
- pending.set(ctx.from.id,{step:"credit_id"});ctx.reply("Hantar Telegram ID reseller:");
-});
-bot.action("prices",async ctx=>{
- await ctx.answerCbQuery();if(!isAdmin(ctx))return ctx.reply("Admin sahaja.");
- const rows=db.prepare("SELECT * FROM prices ORDER BY months").all();
- pending.set(ctx.from.id,{step:"price_month"});
- ctx.reply("Harga semasa:\\n"+rows.map(x=>`${x.months} bulan = RM ${x.price.toFixed(2)}`).join("\\n")+"\\n\\nUntuk ubah harga, hantar bilangan bulan (1, 3, 6, 12):");
-});
-bot.action("delete",async ctx=>{
- await ctx.answerCbQuery();if(!isAdmin(ctx))return ctx.reply("Admin sahaja.");
- pending.set(ctx.from.id,{step:"delete_code"});ctx.reply("Hantar kod customer yang hendak dipadam:");
-});
-bot.on("text",async ctx=>{
- const p=pending.get(ctx.from.id); if(!p)return;
- const t=ctx.message.text.trim();
- if(p.step==="create_name"){
-  if(t.length>80)return ctx.reply("Nama terlalu panjang. Cuba nama ringkas.");
-  const code=codeGen(), expiry=dateText(addMonths(new Date(),p.months));
-  db.prepare("INSERT INTO customers(code,name,owner_id,plan_months,price,expires_at) VALUES(?,?,?,?,?,?)").run(code,t,Number(ctx.from.id),p.months,p.price,expiry);
-  if(!isAdmin(ctx))db.prepare("UPDATE users SET balance=balance-? WHERE telegram_id=?").run(p.price,Number(ctx.from.id));
-  db.prepare("INSERT INTO transactions(actor_id,kind,amount,customer_code,note) VALUES(?,?,?,?,?)").run(Number(ctx.from.id),"create",-p.price,code,`${p.months} months`);
-  pending.delete(ctx.from.id);
-  return ctx.reply(`✅ ID berjaya dicipta\\nKod: ${code}\\nNama: ${t}\\nTempoh: ${p.months} bulan\\nExpired: ${expiry}\\nHarga: RM ${p.price.toFixed(2)}\\n\\nNota: Ini rekod pengurusan langganan; integrasi ke platform OTT perlu API penyedia yang sah.`);
- }
- if(p.step==="renew_code"){
-  const code=t.toUpperCase(); const c=db.prepare("SELECT * FROM customers WHERE code=?").get(code);
-  if(!c)return ctx.reply("Kod tidak dijumpai. Cuba semula:");
-  if(!isAdmin(ctx)&&c.owner_id!==Number(ctx.from.id))return ctx.reply("Kod ini bukan milik anda. Hantar kod lain:");
-  pending.set(ctx.from.id,{step:"renew_month",code});
-  return ctx.reply("Pilih tempoh renew:",monthsKeyboard("rm"));
- }
- if(p.step==="credit_id"){
-  const id=Number(t);if(!Number.isSafeInteger(id)||id<=0)return ctx.reply("Telegram ID tidak sah.");
-  pending.set(ctx.from.id,{step:"credit_amount",target:id});
-  return ctx.reply("Hantar jumlah kredit RM (contoh 50):");
- }
- if(p.step==="credit_amount"){
-  const amount=Number(t);if(!Number.isFinite(amount)||amount<=0||amount>100000)return ctx.reply("Jumlah tidak sah.");
-  db.prepare("INSERT INTO users(telegram_id,role,balance) VALUES(?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET role='reseller',balance=balance+?,active=1").run(p.target,"reseller",amount,amount);
-  db.prepare("INSERT INTO transactions(actor_id,kind,amount,note) VALUES(?,?,?,?)").run(ADMIN_ID,"credit",amount,`to reseller ${p.target}`);
-  pending.delete(ctx.from.id);return ctx.reply(`Kredit RM ${amount.toFixed(2)} ditambah kepada ${p.target}.`);
- }
- if(p.step==="price_month"){
-  const m=Number(t);if(![1,3,6,12].includes(m))return ctx.reply("Masukkan 1, 3, 6 atau 12:");
-  pending.set(ctx.from.id,{step:"price_amount",months:m});return ctx.reply("Hantar harga baharu RM:");
- }
- if(p.step==="price_amount"){
-  const amount=Number(t);if(!Number.isFinite(amount)||amount<0||amount>10000)return ctx.reply("Harga tidak sah.");
-  db.prepare("INSERT INTO prices(months,price) VALUES(?,?) ON CONFLICT(months) DO UPDATE SET price=excluded.price").run(p.months,amount);
-  pending.delete(ctx.from.id);return ctx.reply(`Harga ${p.months} bulan ditetapkan RM ${amount.toFixed(2)}.`);
- }
- if(p.step==="delete_code"){
-  const code=t.toUpperCase();const c=db.prepare("SELECT * FROM customers WHERE code=?").get(code);
-  if(!c)return ctx.reply("Kod tidak ditemui. Cuba semula:");
-  db.prepare("DELETE FROM customers WHERE code=?").run(code);
-  db.prepare("INSERT INTO transactions(actor_id,kind,amount,customer_code,note) VALUES(?,?,?,?,?)").run(ADMIN_ID,"delete",0,code,c.name);
-  pending.delete(ctx.from.id);return ctx.reply(`Customer ${code} (${c.name}) dipadam dari rekod.`);
- }
-});
-bot.catch(err=>console.error("Bot error",err));
-bot.launch().then(()=>console.log("Bot polling started."));
-process.once("SIGINT",()=>bot.stop("SIGINT"));
-process.once("SIGTERM",()=>bot.stop("SIGTERM"));
+const port=process.env.PORT||3000;
+init().then(()=>app.listen(port,()=>console.log(`MSJ Premium Bot listening on ${port}`))).catch(e=>{console.error(e);process.exit(1);});

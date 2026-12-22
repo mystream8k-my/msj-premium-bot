@@ -1,22 +1,28 @@
-# MSJ PREMIUM ANDROID BOT — Functional management version
+# MSJ PREMIUM BOT v2
 
-## What is implemented
-- Telegram bot menu
-- Create customer records with generated 6-character code
-- Renew customer records by code
-- Reseller credit balance; admin can add reseller credit
-- Price settings for 1, 3, 6, 12 month plans
-- Customer list, expired list, admin delete customer record
-- SQLite database and `/health` endpoint
+This package is a separate new system. It does not modify the existing MSJ OTT Cloudflare panel.
 
-## Environment variables
-- `BOT_TOKEN` — secret token from @BotFather
-- `ADMIN_ID` — your numeric Telegram ID (get it via bot `/myid`)
-- `DB_PATH` — optional SQLite path
+## Render settings
+- Runtime: Node
+- Build command: `npm install`
+- Start command: `npm start`
+- Add environment variables:
+  - `BOT_TOKEN` = full Telegram bot token
+  - `ADMIN_ID` = numeric Telegram user ID
+  - `DATABASE_URL` = PostgreSQL connection string
+  - `PUBLIC_URL` = Render service base URL, e.g. `https://your-service.onrender.com`
 
-## Render setup
-Build: `npm install`
-Start: `npm start`
-Set `BOT_TOKEN` and `ADMIN_ID` under Environment.
+## Database
+Use a PostgreSQL database and set DATABASE_URL. Ensure external connections are enabled and SSL is supported.
 
-IMPORTANT: Render free filesystem is ephemeral; SQLite data can be lost after redeploy/restart. Use a persistent disk or managed database for durable production records. The bot records subscriptions only; it does not create credentials or stream links in a third-party OTT platform. Connect only a provider API you are authorized to use.
+## Initial setup
+1. Deploy the repository.
+2. Start the Telegram bot with `/start`.
+3. Admin selects `Upload Playlist (Admin)` and sends a permitted `.m3u` file as a Telegram document.
+4. Resellers can create IDs. The generated URL is served from this app and checks expiration/block status.
+
+## Important
+- This is a starter implementation, not yet a complete commercial reseller credit/role system.
+- Render Free services can sleep. Persistent database must be PostgreSQL; playlist is stored in the DB.
+- Use only playlists you own or are authorized to distribute.
+- Before production use, add audit logging, admin-only customer management, reseller credits, pricing, and stronger rate limiting.
